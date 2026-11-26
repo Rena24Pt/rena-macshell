@@ -81,7 +81,7 @@ Scope {
     Process {
         id: monListProc
         command: ["hyprctl", "-j", "monitors"]
-        stdout: StdioCollector { onStreamFinished: { try { root.monList = JSON.parse(text); } catch (e) {} } }
+        stdout: StdioCollector { onStreamFinished: { try { root.monList = JSON.parse(text); } catch (e) {} if (root.savedModesPending) root.applySavedModesNow(); } }
     }
     function modeOf(m) { return m.width + "x" + m.height + "@" + Number(m.refreshRate).toFixed(2); }
     function applyMode(out, mode) {
@@ -122,11 +122,21 @@ Scope {
         if (pendingOut !== "" && pendingPrev !== "") applyMode(pendingOut, pendingPrev);
         pendingOut = ""; pendingMode = "";
     }
+    // Saved modes are re-applied once the live monitor list is known, so each monitor keeps the
+    // position and scale it already has (from hyprland.lua) instead of being reset to "auto".
+    property bool savedModesPending: false
     function applySavedModes() {
-        var mm = displays.modes || {};
-        for (var k in mm) Quickshell.execDetached(["hyprctl", "eval", "hl.monitor({ output = \"" + k + "\", mode = \"" + mm[k] + "\", position = \"auto\", scale = 1 })"]);
         if (displays.primary) root.monitorPrimary = displays.primary;
+        savedModesPending = true;
         refreshMons();
+    }
+    function applySavedModesNow() {
+        savedModesPending = false;
+        var mm = displays.modes || {};
+        for (var i = 0; i < monList.length; i++) {
+            var m = monList[i], want = mm[m.name];
+            if (want && modeOf(m) !== want) applyMode(m.name, want);
+        }
     }
     property string monitorPrimary: ""
     function setPrimary(name) {
