@@ -4861,6 +4861,27 @@ Scope {
         ids.sort(function (a, b) { return a - b; });
         return ids;
     }
+    // Per-monitor workspaces (rena fork): hyprland.lua gives each monitor its own block of wsBlock workspaces
+    // (DP-2 = 1-10, HDMI-A-2 = 11-20). Each bar lists only its monitor's block, labelled 1..wsBlock.
+    // wsBlock = 0 restores the upstream behaviour (one shared list on every bar).
+    property int wsBlock: 10
+    function wsBase(mon) {
+        if (wsBlock <= 0 || !mon || !mon.activeWorkspace || mon.activeWorkspace.id <= 0) return 0;
+        return Math.floor((mon.activeWorkspace.id - 1) / wsBlock) * wsBlock;
+    }
+    function wsIdsFor(mon) {
+        if (wsBlock <= 0) return wsIds;
+        var base = wsBase(mon), ids = [], vals = Hyprland.workspaces.values;
+        for (var i = 1; i <= root.wsMin && i <= wsBlock; i++) ids.push(base + i);
+        for (var j = 0; j < vals.length; j++) {
+            var id = vals[j].id;
+            if (id > base && id <= base + wsBlock && ids.indexOf(id) < 0) ids.push(id);
+        }
+        if (ids.length === 0) ids.push(base + 1);
+        ids.sort(function (a, b) { return a - b; });
+        return ids;
+    }
+    function wsLabel(id) { return wsBlock > 0 && id > 0 ? "" + (((id - 1) % wsBlock) + 1) : "" + id; }
     function wsOccupied(id) {
         var vals = Hyprland.workspaces.values;
         for (var i = 0; i < vals.length; i++) if (vals[i].id === id) return (vals[i].toplevels ? vals[i].toplevels.values.length : 0) > 0;
@@ -5846,7 +5867,7 @@ Scope {
                         readonly property var mon: Hyprland.monitorFor(perScreen.modelData)
                         readonly property int activeId: mon && mon.activeWorkspace ? mon.activeWorkspace.id : (Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : -1)
                         Repeater {
-                            model: root.wsIds
+                            model: root.wsIdsFor(wsRow.mon)
                             delegate: Item {
                                 id: wsi
                                 required property var modelData
@@ -5864,7 +5885,7 @@ Scope {
                                 }
                                 Text {
                                     anchors.centerIn: parent
-                                    text: "" + wsi.modelData
+                                    text: root.wsLabel(wsi.modelData)
                                     color: wsi.cur ? bpal.fg : (wsi.busy ? bpal.fg2 : bpal.fg3)
                                     font.family: root.fontForWeight((wsi.cur ? Font.DemiBold : Font.Normal), bpal.fam)
                                     font.pixelSize: 13
@@ -5881,7 +5902,13 @@ Scope {
                         }
                         WheelHandler {
                             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-                            onWheel: event => root.hlWorkspace(event.angleDelta.y > 0 ? "e-1" : "e+1")
+                            onWheel: event => {
+                                // step through this monitor's workspaces (not the focused monitor's)
+                                var ids = root.wsIdsFor(wsRow.mon), k = ids.indexOf(wsRow.activeId);
+                                if (root.wsBlock <= 0 || k < 0) { root.hlWorkspace(event.angleDelta.y > 0 ? "e-1" : "e+1"); return; }
+                                k = event.angleDelta.y > 0 ? Math.max(0, k - 1) : Math.min(ids.length - 1, k + 1);
+                                root.hlWorkspace("" + ids[k]);
+                            }
                         }
                     }
 
