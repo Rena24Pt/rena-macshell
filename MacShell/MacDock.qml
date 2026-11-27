@@ -3605,6 +3605,19 @@ Scope {
                 }
                 ProgressBar { visible: lockPane.syncing; indeterminate: true }
                 SLabel { t: pal; visible: lockPane.syncNotice !== ""; text: lockPane.syncNotice }
+                // ── Style: macOS look or terminal look (lock screen and login screen) ──
+                SLabel { t: pal; text: I18n.tr("Style"); font.weight: Font.DemiBold; topPadding: 6 }
+                SCard {
+                    t: pal
+                    SRow {
+                        t: pal; title: I18n.tr("Look")
+                        SSegmented {
+                            t: pal; model: [I18n.tr("macOS"), I18n.tr("Terminal")]; segWidth: 110
+                            current: root.bar && root.bar.lockStyle === "terminal" ? 1 : 0
+                            onPicked: i => { if (root.bar) root.bar.lockStyle = i === 1 ? "terminal" : "mac"; }
+                        }
+                    }
+                }
                 // ── Clock ──
                 // the clock fonts, loaded straight from their files so the previews never fall back to another face
                 FontLoader { id: fNunito; source: "file://" + Quickshell.env("HOME") + "/.local/share/fonts/Nunito/Nunito.ttf" }

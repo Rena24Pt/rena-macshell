@@ -24,6 +24,15 @@ ShellRoot {
     id: root
     readonly property bool preview: Quickshell.env("MACLOCK_PREVIEW") === "1"
     readonly property bool daemonMode: Quickshell.env("MACLOCK_DAEMON") === "1"
+    // look: "mac" (LockScreen.qml) or "terminal" (TermScreen.qml). MacShell → Settings → Lock Screen → Style
+    // (`lockStyle` in ~/.config/macbar/settings.json); MACLOCK_STYLE overrides it (previews). Read synchronously so
+    // the lock never flashes the other style first.
+    FileView { id: barSettings; path: (Quickshell.env("HOME") || "") + "/.config/macbar/settings.json"; blockLoading: true; printErrors: false }
+    readonly property string lockStyle: {
+        var e = Quickshell.env("MACLOCK_STYLE") || "";
+        if (e === "mac" || e === "terminal") return e;
+        try { return JSON.parse(barSettings.text() || "{}").lockStyle === "terminal" ? "terminal" : "mac"; } catch (err) { return "mac"; }
+    }
     // Default launch keeps the original behavior and locks immediately. In daemon mode, wait for IPC.
     property bool lockRequested: !daemonMode
     function requestLock() {
@@ -106,6 +115,17 @@ ShellRoot {
         function unlock() {
             unlocking = true;
             sound("unlock");
+            // the terminal style plays its sequence first and calls finishUnlock(); the safety timer covers a screen
+            // that never reports back (the lock must not stay up after a correct password)
+            if (root.lockStyle === "terminal") safetyTimer.start();
+            else unlockTimer.start();
+        }
+        property bool finishing: false
+        function finishUnlock() {
+            if (finishing) return;
+            finishing = true;
+            safetyTimer.stop();
+            unlockTimer.interval = 30;
             unlockTimer.start();
         }
     }
@@ -143,6 +163,7 @@ ShellRoot {
         }
     }
     Timer { id: quitTimer; interval: 150; onTriggered: Qt.quit() }
+    Timer { id: safetyTimer; interval: 6000; onTriggered: lockState.finishUnlock() }
 
     PamContext {
         id: pam
@@ -233,11 +254,14 @@ ShellRoot {
             id: surf
             // transparent + Hyprland's session_lock_xray: the lock fades in over the desktop and fades out to it
             color: "transparent"
-            LockScreen {
+            readonly property bool primarySurface: root.primary === "" || surf.screen === null || surf.screen.name === root.primary
+            Loader {
                 anchors.fill: parent
-                st: lockState
-                isPrimary: root.primary === "" || surf.screen === null || surf.screen.name === root.primary
+                focus: true
+                sourceComponent: root.lockStyle === "terminal" ? termLock : macLock
             }
+            Component { id: macLock; LockScreen { st: lockState; isPrimary: surf.primarySurface } }
+            Component { id: termLock; TermScreen { st: lockState; mode: "lock"; isPrimary: surf.primarySurface } }
         }
     }
 
@@ -254,11 +278,14 @@ ShellRoot {
             WlrLayershell.layer: WlrLayer.Overlay
             WlrLayershell.namespace: "maclock-preview"
             WlrLayershell.keyboardFocus: Quickshell.env("MACLOCK_PREVIEW_KB") === "1" && modelData.name === root.primary ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
-            LockScreen {
+            readonly property bool primarySurface: root.primary === "" || pw.modelData.name === root.primary
+            Loader {
                 anchors.fill: parent
-                st: lockState
-                isPrimary: root.primary === "" || pw.modelData.name === root.primary
+                focus: true
+                sourceComponent: root.lockStyle === "terminal" ? termPreview : macPreview
             }
+            Component { id: macPreview; LockScreen { st: lockState; isPrimary: pw.primarySurface } }
+            Component { id: termPreview; TermScreen { st: lockState; mode: "lock"; isPrimary: pw.primarySurface } }
         }
     }
 }
