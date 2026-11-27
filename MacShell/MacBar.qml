@@ -2669,8 +2669,10 @@ Scope {
             + "timeout 4 bluetoothctl devices 2>/dev/null </dev/null | while read -r _ mac name; do "
             + "[ -n \"$mac\" ] || continue; "
             + "i=$(timeout 3 bluetoothctl info \"$mac\" 2>/dev/null </dev/null); "
-            + "pr=$(printf '%s\\n' \"$i\" | grep -Ec 'Paired: yes|Bonded: yes'); "
-            + "c=$(printf '%s\\n' \"$i\" | grep -c 'Connected: yes'); "
+            // anchored and 0/1, not a line count: BlueZ >= 5.8x adds per-bearer lines (LE.Connected, BREDR.Paired...),
+            // so "grep -c" returned 2 or 4 and the parser below (which wants exactly "1") showed nothing as connected
+            + "pr=0; printf '%s\\n' \"$i\" | grep -Eq '^[[:space:]]*(Paired|Bonded): yes' && pr=1; "
+            + "c=0; printf '%s\\n' \"$i\" | grep -Eq '^[[:space:]]*Connected: yes' && c=1; "
             + "b=$(printf '%s\\n' \"$i\" | sed -n 's/.*Battery Percentage: 0x[0-9a-fA-F]* (\\([0-9]*\\)).*/\\1/p' | head -n1); "
             + "printf 'D:%s\\t%s\\t%s\\t%s\\t%s\\n' \"$mac\" \"$pr\" \"$c\" \"$b\" \"$name\"; "
             + "done"
@@ -2727,13 +2729,20 @@ Scope {
         if (connected) {
             btActionProc.command = ["sh", "-c", "bluetoothctl disconnect \"$1\" >/dev/null 2>&1 </dev/null; exit 0", "sh", mac];
         } else {
-            // pair first when needed (with a simple agent, no PIN prompt), trust, then connect
+            // pair first when needed (with a simple agent, no PIN prompt), trust, then connect.
+            // bluetoothctl only registers its --agent in interactive mode ("bluetoothctl --agent X pair MAC" registers
+            // none, and bluetoothd then rejects the pairing: "No agent available for request type 2"), so pairing runs
+            // in one interactive session fed through a pipe, kept open until the result shows up in its output.
             btActionProc.command = ["sh", "-c",
                 "d=\"$1\"; "
                 + "fail() { m=$(printf '%s\\n' \"$1\" | grep -iE 'fail|error|not available|timeout|rejected|canceled' | tail -n1); "
                 + "[ -n \"$m\" ] || m=\"$2\"; echo \"$m\" >&2; exit 1; }; "
                 + "if ! bluetoothctl info \"$d\" 2>/dev/null </dev/null | grep -qE 'Paired: yes|Bonded: yes'; then "
-                + "o=$(timeout 45 bluetoothctl --agent NoInputNoOutput pair \"$d\" 2>&1 </dev/null); "
+                + "t=$(mktemp) || fail '' 'Could not pair.'; "
+                + "{ sleep 1; printf 'pair %s\\n' \"$d\"; n=0; "
+                + "while [ $n -lt 45 ] && ! grep -qE 'Pairing successful|Failed to pair|not available' \"$t\"; do sleep 1; n=$((n+1)); done; "
+                + "printf 'quit\\n'; } | timeout 50 bluetoothctl --agent NoInputNoOutput >\"$t\" 2>&1; "
+                + "o=$(tr '\\r' '\\n' <\"$t\" | sed 's/\\x1b\\[[0-9;]*[A-Za-z]//g'); rm -f \"$t\"; "
                 + "printf '%s\\n' \"$o\" | grep -qi 'Pairing successful' || fail \"$o\" 'Could not pair. Put the device in pairing mode and try again.'; "
                 + "fi; "
                 + "bluetoothctl trust \"$d\" >/dev/null 2>&1 </dev/null; "
