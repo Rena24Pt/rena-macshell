@@ -34,6 +34,14 @@ ShellRoot {
     property int sessionIdx: 0
     readonly property var cu: users.length > 0 ? users[Math.min(userIdx, users.length - 1)] : null
     readonly property string loginUser: cu ? cu.user : ""
+    // look: the user's Settings > Lock Screen > Style (synced), MACGREETER_STYLE overrides it (previews)
+    property bool listed: false             // users/sessions known: only then pick a look (no flash of the other one)
+    readonly property bool termStyle: {
+        var e = Quickshell.env("MACGREETER_STYLE") || "";
+        if (e === "terminal" || e === "mac") return e === "terminal";
+        return !!(cu && cu.lockStyle === "terminal");
+    }
+    readonly property string sessionName: sessions.length > 0 ? String(sessions[Math.min(sessionIdx, sessions.length - 1)].name) : "Hyprland"
 
     function selectUser(i) {
         if (i === userIdx || gs.busy || gs.unlocking) return;
@@ -66,7 +74,12 @@ ShellRoot {
 
     // the monitor that has the pointer / focus gets the full layout, the others show the wallpaper and the clock
     property string primary: ""
-    function pickPrimary() { if (primary === "" && Hyprland.focusedMonitor) primary = Hyprland.focusedMonitor.name; }
+    // the session's leftmost monitor (macshell-greeter sets MACGREETER_PRIMARY from the synced layout), else the focused one
+    function pickPrimary() {
+        var p = Quickshell.env("MACGREETER_PRIMARY") || "";
+        if (primary === "" && p !== "" && Quickshell.screens.some(sc => sc.name === p)) primary = p;
+        if (primary === "" && Hyprland.focusedMonitor) primary = Hyprland.focusedMonitor.name;
+    }
     Component.onCompleted: pickPrimary()
     Timer {
         interval: 500; running: true
@@ -111,12 +124,23 @@ ShellRoot {
             Greetd.createSession(root.loginUser);
         }
         function fail(msg) { pass = ""; message = msg; fails++; msgTimer.restart(); }
-        function unlock() { unlocking = true; unlockTimer.start(); }
+        // terminal style: its success sequence runs first and calls finishUnlock(); the safety timer makes sure the
+        // session still starts if that screen never reports back
+        function unlock() { unlocking = true; if (root.termStyle) safetyTimer.start(); else unlockTimer.start(); }
+        property bool finishing: false
+        function finishUnlock() {
+            if (finishing) return;
+            finishing = true;
+            safetyTimer.stop();
+            unlockTimer.interval = 30;
+            unlockTimer.start();
+        }
     }
     Timer { interval: 1000; running: true; repeat: true; triggeredOnStart: true; onTriggered: gs.now = new Date() }
     Timer { id: idleTimer; interval: 9000; onTriggered: if (gs.pass.length === 0 && !gs.busy) gs.engaged = false }
     Timer { id: msgTimer; interval: 3500; onTriggered: gs.message = "" }
     Timer { id: previewTimer; interval: 700; onTriggered: { gs.busy = false; gs.unlock(); } }
+    Timer { id: safetyTimer; interval: 7000; onTriggered: gs.finishUnlock() }
     // let the exit animation play, then start the session
     Timer {
         id: unlockTimer
@@ -157,9 +181,11 @@ ShellRoot {
                 // the last session, else Hyprland, else the first one
                 var pick = -1;
                 for (i = 0; i < root.sessions.length; i++) if (root.sessions[i].name === o.lastSession) { pick = i; break; }
+                if (pick < 0) for (i = 0; i < root.sessions.length; i++) if (/uwsm/i.test(root.sessions[i].exec) && /hyprland/i.test(root.sessions[i].exec + root.sessions[i].name)) { pick = i; break; }
                 if (pick < 0) for (i = 0; i < root.sessions.length; i++) if (/hyprland/i.test(root.sessions[i].exec + root.sessions[i].name)) { pick = i; break; }
                 root.sessionIdx = Math.max(0, pick);
                 root.applyLanguage();
+                root.listed = true;
             }
         }
     }
@@ -215,33 +241,52 @@ ShellRoot {
             readonly property real u: Math.max(0.6, height / 1200)
             anchors { top: true; bottom: true; left: true; right: true }
             exclusionMode: ExclusionMode.Ignore
-            color: root.preview ? "transparent" : "#0b0b10"
+            color: root.preview ? "transparent" : (root.termStyle ? "#000000" : "#0b0b10")
             WlrLayershell.layer: WlrLayer.Overlay
             WlrLayershell.namespace: "macshell-greeter"
             WlrLayershell.keyboardFocus: !primary ? WlrKeyboardFocus.None : (root.preview ? WlrKeyboardFocus.OnDemand : WlrKeyboardFocus.Exclusive)
 
             Shortcut { sequence: "Ctrl+Shift+Q"; enabled: root.preview; onActivated: Qt.quit() }
 
-            LockScreen {
+            Loader {
                 id: ls
                 anchors.fill: parent
-                st: gs
-                isPrimary: win.primary
+                focus: true
+                active: root.listed || root.preview
+                sourceComponent: root.termStyle ? termScreen : macScreen
+            }
+            Component { id: macScreen; LockScreen { st: gs; isPrimary: win.primary } }
+            Component {
+                id: termScreen
+                TermScreen {
+                    st: gs
+                    mode: "login"
+                    isPrimary: win.primary
+                    loginName: root.loginUser !== "" ? root.loginUser : "user"
+                    headerLine: root.cu && root.cu.lastLogin ? "Last login: " + root.cu.lastLogin + " on tty1" : ""
+                    statusLine: "F1 poweroff  \u00b7  F2 reboot  \u00b7  F3 " + root.sessionName + (root.users.length > 1 ? "  \u00b7  F4 user" : "")
+                    onFnKey: n => {
+                        if (n === 3) root.cycleSession();
+                        else if (n === 4 && root.users.length > 1) root.selectUser((root.userIdx + 1) % root.users.length);
+                        else if (!root.preview && n === 1) Quickshell.execDetached(["systemctl", "poweroff"]);
+                        else if (!root.preview && n === 2) Quickshell.execDetached(["systemctl", "reboot"]);
+                    }
+                }
             }
 
             // users, session and power: along the bottom edge of the main screen
             Item {
                 anchors.fill: parent
                 z: 20
-                visible: win.primary && !gs.unlocking
-                opacity: ls.opacity
+                visible: win.primary && !gs.unlocking && !root.termStyle
+                opacity: ls.item ? ls.item.opacity : 1
 
                 Chip {
                     visible: root.sessions.length > 1
                     u: win.u
                     anchors { left: parent.left; bottom: parent.bottom; leftMargin: 32 * win.u; bottomMargin: 30 * win.u }
                     label: root.sessions.length > 0 ? root.sessions[Math.min(root.sessionIdx, root.sessions.length - 1)].name : ""
-                    onClicked: { root.cycleSession(); ls.forceActiveFocus(); }
+                    onClicked: { root.cycleSession(); (ls.item || ls).forceActiveFocus(); }
                 }
                 Row {
                     visible: root.users.length > 1
@@ -255,7 +300,7 @@ ShellRoot {
                             u: win.u
                             label: modelData.name || modelData.user
                             active: index === root.userIdx
-                            onClicked: { root.selectUser(index); ls.forceActiveFocus(); }
+                            onClicked: { root.selectUser(index); (ls.item || ls).forceActiveFocus(); }
                         }
                     }
                 }

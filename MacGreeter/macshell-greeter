@@ -38,7 +38,25 @@ else
     CONF="$RT/macshell-greeter-hyprland.conf"; TPL="$SYS/hyprland.conf.in"
 fi
 
-sed -e "s|@SYS@|$SYS|g" -e "s|@KB_LAYOUT@|$layout|g" -e "s|@KB_VARIANT@|$variant|g" "$TPL" > "$CONF" || exit 1
+# monitors: the last user's layout (macshell-greeter-sync saved it), so the greeter uses the session's modes and positions
+# and nothing modesets at the hand-off; the first (leftmost) one shows the login box. Unknown monitors: preferred, auto.
+MON="$RT/macshell-greeter-monitors.lua"; : > "$MON"; primary=""
+for f in "$STATE/users/$lu/monitors" "$STATE"/users/*/monitors; do
+    [ -f "$f" ] || continue
+    while IFS="$(printf '\t')" read -r name mode pos scale; do
+        name=$(printf '%s' "$name" | tr -cd 'A-Za-z0-9_.-'); mode=$(printf '%s' "$mode" | tr -cd '0-9x@.')
+        pos=$(printf '%s' "$pos" | tr -cd '0-9x-'); scale=$(printf '%s' "$scale" | tr -cd '0-9.')
+        [ -n "$name" ] && [ -n "$mode" ] && [ -n "$pos" ] || continue
+        [ -n "$primary" ] || primary="$name"
+        printf 'hl.monitor({ output = "%s", mode = "%s", position = "%s", scale = %s })\n' "$name" "$mode" "$pos" "${scale:-1}" >> "$MON"
+    done < "$f"
+    break
+done
+printf 'hl.monitor({ output = "", mode = "preferred", position = "auto", scale = 1 })\n' >> "$MON"
+export MACGREETER_PRIMARY="$primary"
+
+sed -e "s|@SYS@|$SYS|g" -e "s|@KB_LAYOUT@|$layout|g" -e "s|@KB_VARIANT@|$variant|g" "$TPL" \
+    | awk -v f="$MON" '/@MONITORS@/ { while ((getline l < f) > 0) print l; next } { print }' > "$CONF" || exit 1
 
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Hyprland

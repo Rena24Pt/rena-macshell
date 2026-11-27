@@ -47,6 +47,16 @@ h=$(jq -r 'if .use24h == false then "false" else "true" end' "$S" 2>/dev/null); 
 lang=$(jq -r '.language // "auto"' "$S" 2>/dev/null); lang="${lang:-auto}"
 clock=$(jq -c '{f: .lockClockFont, w: .lockClockWeight, m: .lockClockMaterial, d: .lockClockDate, i: .lockClockIntensity, c: .lockClockTint}' "$S" 2>/dev/null)
 [ -n "$clock" ] || clock='{}'
+# lock/login look (Settings > Lock Screen > Style) and when this login happened (the terminal style's "Last login:" line)
+style=$(jq -r 'if .lockStyle == "terminal" then "terminal" else "mac" end' "$S" 2>/dev/null); [ "$style" = terminal ] || style=mac
+lastlogin=$(LC_ALL=C date '+%a %b %e %H:%M' 2>/dev/null | tr -s ' ')
+
+# ── monitor layout of the running Hyprland, leftmost first (the greeter uses the same modes, so nothing modesets at
+#    the hand-off to the session). One line per monitor: name, WxH@Hz, XxY, scale; only characters those can contain ──
+hyprctl monitors -j 2>/dev/null | jq -r 'sort_by(.x, .y) | .[] | select(.disabled | not)
+    | "\(.name)\t\(.width)x\(.height)@\((.refreshRate * 100 | round) / 100)\t\(.x)x\(.y)\t\(.scale)"' 2>/dev/null \
+    | tr -cd 'A-Za-z0-9_.@x\t\n-' > "$D/monitors.new" && [ -s "$D/monitors.new" ] && mv -f "$D/monitors.new" "$D/monitors"
+rm -f "$D/monitors.new"
 
 # ── keyboard layout of the running Hyprland (the greeter uses it, so the password is typed on the same layout) ──
 kb=$(hyprctl getoption input:kb_layout -j 2>/dev/null | jq -r '.str // empty' 2>/dev/null)
@@ -54,7 +64,8 @@ kv=$(hyprctl getoption input:kb_variant -j 2>/dev/null | jq -r '.str // empty' 2
 [ -n "$kb" ] && printf '%s\n%s\n' "$kb" "$kv" > "$D/kb"
 
 jq -n --arg name "$name" --arg avatar "$avatar" --arg wallpaper "$wall" --argjson use24h "$h" --arg lang "$lang" --argjson clock "$clock" \
-    '{name: $name, avatar: $avatar, wallpaper: $wallpaper, use24h: $use24h, language: $lang, clock: $clock}' > "$D/profile.json.new" \
+    --arg style "$style" --arg lastlogin "$lastlogin" \
+    '{name: $name, avatar: $avatar, wallpaper: $wallpaper, use24h: $use24h, language: $lang, clock: $clock, lockStyle: $style, lastLogin: $lastlogin}' > "$D/profile.json.new" \
     && mv -f "$D/profile.json.new" "$D/profile.json"
 chmod 755 "$D" 2>/dev/null; chmod 644 "$D"/* 2>/dev/null
 say "Login screen data updated for $U ($D)"

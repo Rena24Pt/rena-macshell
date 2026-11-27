@@ -82,7 +82,7 @@ Item {
         var days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], mons = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         var stamp = days[d.getDay()] + " " + mons[d.getMonth()] + " " + d.getDate() + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
         var h = headerLine !== "" ? headerLine : (mode === "login" ? "" : "Session locked: " + stamp);
-        if (h !== "") push(span(cDim, esc(h)));
+        if (h !== "" && lines.length === 0) push(span(cDim, esc(h)));
     }
     onHeaderLineChanged: if (headerLine !== "" && lines.length <= 1 && !sequencing) lines = [span(cDim, esc(headerLine))]
 
