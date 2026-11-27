@@ -32,9 +32,10 @@ Item {
     readonly property color cMauve: "#b79ea9"
     readonly property color cStone: "#95aaa6"
     readonly property color cBlue: "#8f9db1"
-    // box: same size as the welcome terminal Hyprland opens after login (1100x640 at scale 1), scaled down on small screens
+    // box: same size as the welcome terminal Hyprland opens after login (1100x860 at scale 1: room for the shell plus
+    // the 21-row spinning-logo strip), scaled down on small screens
     readonly property real boxW: Math.max(0, Math.min(1100, width - 80))
-    readonly property real boxH: Math.max(0, Math.min(640, height - 80))
+    readonly property real boxH: Math.max(0, Math.min(860, height - 80))
     readonly property int px: 16                 // Ghostty font-size 12 pt at 96 dpi
 
     function hx(c) { return String(c); }
