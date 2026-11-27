@@ -2529,17 +2529,18 @@ Scope {
     function refreshConnections() { if (!connProc.running) connProc.running = true; }
     Process {
         id: connProc
-        command: ["sh", "-c", "nmcli -t -f NAME,TYPE,DEVICE connection show 2>/dev/null"]
+        command: ["sh", "-c", "nmcli -t -f NAME,UUID,TYPE,DEVICE connection show 2>/dev/null"]
         stdout: StdioCollector {
             onStreamFinished: {
                 var rows = [], lines = text.split("\n");
                 for (var i = 0; i < lines.length; i++) {
                     if (!lines[i]) continue;
                     var f = root.splitNm(lines[i]);
-                    if (f.length < 3) continue;
-                    var type = f[1];
-                    if (type !== "vpn" && type !== "802-3-ethernet") continue;
-                    rows.push({ name: f[0], type: type, device: f[2] === "--" ? "" : f[2], active: f[2] !== "--" });
+                    if (f.length < 4) continue;
+                    var type = f[2];
+                    if (type !== "vpn" && type !== "wireguard" && type !== "802-3-ethernet") continue;
+                    rows.push({ name: f[0], uuid: f[1], type: type, device: f[3] === "--" ? "" : f[3], active: f[3] !== "--",
+                                vpn: type === "vpn" || type === "wireguard" });
                 }
                 rows.sort(function (a,b) { return (b.active?1:0)-(a.active?1:0); });
                 root.otherConnections = rows;
@@ -2548,10 +2549,91 @@ Scope {
     }
     function toggleConnection(c) {
         if (!c) return;
-        var args = c.active ? ["nmcli", "connection", "down", "id", c.name] : ["nmcli", "connection", "up", "id", c.name];
+        var key = c.uuid ? ["uuid", c.uuid] : ["id", c.name];
+        var args = ["nmcli", "connection", c.active ? "down" : "up"].concat(key);
         Quickshell.execDetached(args); connectionRefresh.restart();
     }
-    Timer { id: connectionRefresh; interval: 1200; onTriggered: root.refreshConnections() }
+    Timer { id: connectionRefresh; interval: 1200; onTriggered: { root.refreshConnections(); root.refreshWg(); } }
+
+    // ═════════════ WIREGUARD (rena fork) ═════════════
+    // Tunnels are NetworkManager connections of type "wireguard"; macshell-wg.sh does the nmcli work.
+    // Used by Settings -> Network (list, on/off, auto-connect, import, add manually, remove) and by the Wi-Fi menu.
+    readonly property string wgScript: Quickshell.env("HOME") + "/.config/hypr-macshell/scripts/macshell-wg.sh"
+    property var wgTunnels: []          // [{ uuid, name, state: "on"|"starting"|"off", active, autoconnect, address }]
+    property string wgBusy: ""          // uuid being changed, or "add" while importing / creating
+    property string wgError: ""
+    property string wgNotice: ""
+    property var wgOnOk: null           // called once after the current action succeeds
+    function refreshWg() { if (!wgListProc.running) wgListProc.running = true; }
+    Process {
+        id: wgListProc
+        command: ["bash", root.wgScript, "list"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var out = [], l = text.split("\n");
+                for (var i = 0; i < l.length; i++) {
+                    var f = l[i].split("\t");
+                    if (f.length < 6 || f[0] !== "WG") continue;
+                    out.push({ uuid: f[1], name: f[2], state: f[3], active: f[3] !== "off", autoconnect: f[4] === "yes", address: f[5] });
+                }
+                if (JSON.stringify(out) !== JSON.stringify(root.wgTunnels)) root.wgTunnels = out;
+            }
+        }
+    }
+    Process {
+        id: wgActProc
+        property string input: ""
+        onStarted: { if (input !== "") { write(input); input = ""; } stdinEnabled = false; }
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var l = text.split("\n"), ok = false;
+                for (var i = 0; i < l.length; i++) {
+                    if (l[i].indexOf("ERR:") === 0) root.wgError = l[i].slice(4);
+                    else if (l[i].indexOf("OK:") === 0) { ok = true; root.wgNotice = l[i].slice(3); }
+                }
+                if (ok && root.wgError === "" && typeof root.wgOnOk === "function") root.wgOnOk();
+                root.wgOnOk = null;
+            }
+        }
+        onExited: (code, status) => {
+            if (code !== 0 && root.wgError === "") root.wgError = "Something went wrong (exit code " + code + ")";
+            root.wgBusy = "";
+            wgAfter.restart();
+        }
+    }
+    Timer { id: wgAfter; interval: 600; onTriggered: { root.refreshWg(); root.refreshConnections(); } }
+    function wgAction(args, busy, input, onOk) {
+        if (wgActProc.running) return false;
+        wgError = ""; wgNotice = "";
+        wgBusy = busy || "";
+        wgOnOk = onOk || null;
+        wgActProc.input = input || "";
+        wgActProc.stdinEnabled = !!input;
+        wgActProc.command = ["bash", wgScript].concat(args);
+        wgActProc.running = true;
+        return true;
+    }
+    function wgSet(t, on) { if (t && on !== t.active) wgAction([on ? "up" : "down", t.uuid], t.uuid); }
+    function wgSetAuto(t, on) { if (t) wgAction(["autoconnect", t.uuid, on ? "yes" : "no"], t.uuid); }
+    function wgDelete(t) { if (t) wgAction(["delete", t.uuid], t.uuid); }
+    function wgCreate(name, conf, onOk) { return wgAction(["create", name], "add", conf, onOk); }
+    function wgImportPick() { if (!wgPickProc.running && !wgActProc.running) { wgError = ""; wgPickProc.running = true; } }
+    Process {
+        id: wgPickProc
+        command: ["sh", "-c",
+            "if command -v zenity >/dev/null 2>&1; then zenity --file-selection --title='Import WireGuard Tunnel' --filename=\"$HOME/\" "
+            + "--file-filter='WireGuard (*.conf) | *.conf' --file-filter='All files | *' 2>/dev/null; "
+            + "elif command -v kdialog >/dev/null 2>&1; then kdialog --getopenfilename \"$HOME\" '*.conf' 2>/dev/null; "
+            + "elif command -v yad >/dev/null 2>&1; then yad --file --title='Import WireGuard Tunnel' 2>/dev/null; "
+            + "else echo '!nopicker'; fi"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var f = text.trim();
+                if (f === "!nopicker") root.wgError = "No file chooser found (install zenity).";
+                else if (f !== "") root.wgAction(["import", f], "add");
+            }
+        }
+    }
 
     // ═════════════ BLUETOOTH ═════════════
     property bool btOn: false
@@ -7273,9 +7355,18 @@ Scope {
                                     required property var modelData
                                     width: parent.width; height: 30
                                     Rectangle { anchors.fill:parent; radius:8; color:connMa.containsMouse?pp.hover:"transparent" }
-                                    Glyph { x:8; anchors.verticalCenter:parent.verticalCenter; width:14; height:14; kind:modelData.type==="vpn"?"lock":"wifi"; color:pp.fg }
-                                    Text { x:30; anchors.verticalCenter:parent.verticalCenter; width:parent.width-42; elide:Text.ElideRight; text:modelData.name+(modelData.active?I18n.tr(" · Connected"):""); color:pp.fg; font.family: root.fontForWeight(Font.Normal, pp.fam); font.weight: (pp === ccPal ? Font.DemiBold : Font.Normal); font.pixelSize:12 }
                                     MouseArea { id:connMa; anchors.fill:parent; hoverEnabled:true; onClicked:root.toggleConnection(modelData) }
+                                    Glyph { x:8; anchors.verticalCenter:parent.verticalCenter; width:14; height:14; kind:modelData.vpn?"lock":"wifi"; color:pp.fg }
+                                    Text { x:30; anchors.verticalCenter:parent.verticalCenter; width:parent.width-42-(connSw.visible?connSw.width+6:0); elide:Text.ElideRight; text:modelData.name+(modelData.active?I18n.tr(" · Connected"):""); color:pp.fg; font.family: root.fontForWeight(Font.Normal, pp.fam); font.weight: (pp === ccPal ? Font.DemiBold : Font.Normal); font.pixelSize:12 }
+                                    PSwitch {
+                                        id: connSw
+                                        visible: modelData.vpn
+                                        t: pp
+                                        anchors.right: parent.right; anchors.rightMargin: 4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        checked: modelData.active
+                                        onToggled: root.toggleConnection(modelData)
+                                    }
                                 }
                             }
                         }

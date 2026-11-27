@@ -452,6 +452,46 @@ Scope {
         MouseArea { id: ma; anchors.fill: parent; onClicked: b.clicked() }
     }
 
+    // single-line text field (rena fork; used by the WireGuard form)
+    component WgField: Rectangle {
+        id: fld
+        required property var t
+        property string text: ""
+        property string placeholder: ""
+        property bool secret: false
+        signal edited(string value)
+        width: 240; height: 24; radius: 6
+        color: t.ctrl
+        border.width: 1
+        border.color: fin.activeFocus ? t.accent : t.cardBorder
+        TextInput {
+            id: fin
+            anchors.fill: parent
+            anchors.leftMargin: 8; anchors.rightMargin: 8
+            verticalAlignment: TextInput.AlignVCenter
+            clip: true
+            selectByMouse: true
+            echoMode: fld.secret ? TextInput.Password : TextInput.Normal
+            text: fld.text
+            onTextEdited: fld.edited(text)
+            color: fld.t.text
+            selectionColor: fld.t.accent
+            font.family: root.fontForWeight(Font.Normal, fld.t.fam)
+            font.pixelSize: 12
+        }
+        Text {
+            visible: fin.text === ""
+            x: 8
+            width: parent.width - 16
+            elide: Text.ElideRight
+            anchors.verticalCenter: parent.verticalCenter
+            text: fld.placeholder
+            color: fld.t.text3
+            font.family: root.fontForWeight(Font.Normal, fld.t.fam)
+            font.pixelSize: 12
+        }
+    }
+
     // Light / Dark appearance thumbnail
     component SThemeTile: Item {
         id: tile
@@ -692,7 +732,7 @@ Scope {
             // 1 · Connectivity
             { id: "wifi",       sec: 1, name: "Wi-Fi",           wg: "wifi",       c1: "#3D9BFF", c2: "#0A6CFF", keys: "wireless network internet ssid join" },
             { id: "bluetooth",  sec: 1, name: "Bluetooth",       wg: "bluetooth",  c1: "#3D9BFF", c2: "#0A6CFF", keys: "devices pair headphones mouse keyboard" },
-            { id: "network",    sec: 1, name: "Network",         wg: "ethernet",   c1: "#3D9BFF", c2: "#0A6CFF", keys: "ethernet ip address vpn tailscale connection" },
+            { id: "network",    sec: 1, name: "Network",         wg: "ethernet",   c1: "#3D9BFF", c2: "#0A6CFF", keys: "ethernet ip address vpn tailscale connection wireguard tunnel wg import" },
             // 2 · System
             { id: "general",    sec: 2, name: "General",         glyph: "behavior", c1: "#8E8E93", c2: "#636366", keys: "language shell enable disable dock menu bar panel show hide off on" },
             { id: "appearance", sec: 2, name: "Appearance",      glyph: "appearance", c1: "#3A3A3C", c2: "#1C1C1E", keys: "theme dark light auto mode accent color glass liquid apple style blur font spotlight top bar menus" },
@@ -2686,7 +2726,7 @@ Scope {
                 id: netPane
                 spacing: 10
                 property var devs: []
-                Component.onCompleted: netProc.running = true
+                Component.onCompleted: { netProc.running = true; wgClearForm(); }
                 Timer { interval: 4000; repeat: true; running: prefsWindow.visible; onTriggered: if (!netProc.running) netProc.running = true }
                 Process {
                     id: netProc
@@ -2707,9 +2747,153 @@ Scope {
                             required property var modelData
                             t: pal
                             readonly property bool up: modelData.state.indexOf("connected") === 0
-                            title: ({ ethernet: I18n.tr("Ethernet"), wifi: I18n.tr("Wi-Fi"), tun: modelData.dev === "tailscale0" ? I18n.tr("Tailscale") : I18n.tr("VPN") })[modelData.type] || modelData.dev
+                            title: ({ ethernet: I18n.tr("Ethernet"), wifi: I18n.tr("Wi-Fi"), wireguard: I18n.tr("WireGuard") + " · " + modelData.dev, tun: modelData.dev === "tailscale0" ? I18n.tr("Tailscale") : I18n.tr("VPN") })[modelData.type] || modelData.dev
                             subtitle: (up ? I18n.tr("Connected") : I18n.tr("Not Connected")) + (modelData.con !== "" ? " · " + modelData.con : "") + (modelData.ip !== "" ? " · " + modelData.ip : "")
                             Rectangle { width: 10; height: 10; radius: 5; color: parent.up ? "#30D158" : pal.text3 }
+                        }
+                    }
+                }
+
+                // ── VPN: WireGuard tunnels (rena fork; logic in MacBar.qml "WIREGUARD", nmcli via macshell-wg.sh) ──
+                readonly property var wgList: root.bar ? root.bar.wgTunnels : []
+                readonly property string wgBusy: root.bar ? root.bar.wgBusy : ""
+                property bool adding: false
+                property string formError: ""
+                Timer { interval: 3000; repeat: true; running: prefsWindow.visible; triggeredOnStart: true; onTriggered: if (root.bar) root.bar.refreshWg() }
+                // the form's values (inline-component instances in this file can't carry ids, so no wgName.text etc.)
+                property var form: ({})
+                function setF(k, v) { var f = {}; for (var x in form) f[x] = form[x]; f[k] = v; form = f; }
+                function wgClearForm() { form = { allowed: "0.0.0.0/0, ::/0" }; formError = ""; }
+                function wgSave() {
+                    var one = function (k) { return String(netPane.form[k] || "").replace(/[\r\n]+/g, " ").trim(); };
+                    var keyRe = /^[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=$/;
+                    var name = one("name"), priv = one("priv"), addr = one("addr"), dns = one("dns"), pub = one("pub"),
+                        psk = one("psk"), ep = one("endpoint"), allowed = one("allowed"), keep = one("keep");
+                    if (name === "") { formError = I18n.tr("Give the tunnel a name."); return; }
+                    if (!/^[A-Za-z0-9_=+.-]{1,15}$/.test(name)) { formError = I18n.tr("Name: up to 15 letters, digits or _ = + . - (no spaces)."); return; }
+                    if (!keyRe.test(priv)) { formError = I18n.tr("The private key should be 44 characters ending in \"=\"."); return; }
+                    if (addr === "") { formError = I18n.tr("Enter the tunnel address, for example 10.0.0.2/32."); return; }
+                    if (!keyRe.test(pub)) { formError = I18n.tr("The peer public key should be 44 characters ending in \"=\"."); return; }
+                    if (psk !== "" && !keyRe.test(psk)) { formError = I18n.tr("The preshared key should be 44 characters ending in \"=\" (or leave it empty)."); return; }
+                    if (!/^(\[[0-9A-Fa-f:.]+\]|[^\s:]+):\d{1,5}$/.test(ep)) { formError = I18n.tr("Endpoint must be host:port, for example vpn.example.com:51820."); return; }
+                    if (allowed === "") { formError = I18n.tr("Enter the allowed IPs (0.0.0.0/0, ::/0 sends all traffic through the tunnel)."); return; }
+                    if (keep !== "" && !/^\d{1,5}$/.test(keep)) { formError = I18n.tr("Keepalive is a number of seconds, for example 25."); return; }
+                    var c = "[Interface]\nPrivateKey = " + priv + "\nAddress = " + addr + "\n" + (dns !== "" ? "DNS = " + dns + "\n" : "")
+                          + "\n[Peer]\nPublicKey = " + pub + "\n" + (psk !== "" ? "PresharedKey = " + psk + "\n" : "")
+                          + "Endpoint = " + ep + "\nAllowedIPs = " + allowed + "\n" + (keep !== "" ? "PersistentKeepalive = " + keep + "\n" : "");
+                    formError = "";
+                    if (root.bar) root.bar.wgCreate(name, c, function () { netPane.wgClearForm(); netPane.adding = false; });
+                }
+
+                SLabel { t: pal; header: true; text: I18n.tr("VPN · WireGuard") }
+                SCard {
+                    t: pal
+                    Repeater {
+                        model: netPane.wgList
+                        delegate: Column {
+                            id: wgRow
+                            required property var modelData
+                            required property int index
+                            width: parent.width
+                            property bool open: false
+                            property bool confirmDel: false
+                            readonly property bool busy: netPane.wgBusy === modelData.uuid
+                            Item { visible: wgRow.index > 0; width: 1; height: 1 }   // pushes the SRow below y=0 so it draws its separator
+                            SRow {
+                                t: pal
+                                title: wgRow.modelData.name
+                                subtitle: (wgRow.busy ? I18n.tr("Working\u2026")
+                                          : wgRow.modelData.state === "on" ? I18n.tr("Connected") + (wgRow.modelData.address !== "" ? " · " + wgRow.modelData.address : "")
+                                          : wgRow.modelData.state === "starting" ? I18n.tr("Connecting\u2026") : I18n.tr("Not Connected"))
+                                          + (wgRow.modelData.autoconnect ? " · " + I18n.tr("Connects automatically") : "")
+                                Row {
+                                    spacing: 10
+                                    SButton { t: pal; anchors.verticalCenter: parent.verticalCenter; text: wgRow.open ? I18n.tr("Done") : I18n.tr("Options\u2026"); onClicked: { wgRow.open = !wgRow.open; wgRow.confirmDel = false; } }
+                                    SSwitch {
+                                        t: pal
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        checked: wgRow.modelData.active
+                                        onToggled: v => { if (root.bar) root.bar.wgSet(wgRow.modelData, v); }
+                                    }
+                                }
+                            }
+                            SRow {
+                                visible: wgRow.open
+                                t: pal
+                                title: I18n.tr("Connect automatically")
+                                subtitle: I18n.tr("Turn the tunnel on at login and whenever the network comes back")
+                                SSwitch {
+                                    t: pal
+                                    checked: wgRow.modelData.autoconnect
+                                    onToggled: v => { if (root.bar) root.bar.wgSetAuto(wgRow.modelData, v); }
+                                }
+                            }
+                            SRow {
+                                visible: wgRow.open
+                                t: pal
+                                title: I18n.tr("Remove Tunnel")
+                                subtitle: wgRow.confirmDel ? I18n.tr("Click Remove again to delete it and its keys from NetworkManager.")
+                                                           : I18n.tr("Deletes the tunnel and its keys from this computer. The original .conf file is not touched.")
+                                SButton {
+                                    t: pal; destructive: true
+                                    text: wgRow.confirmDel ? I18n.tr("Remove") : I18n.tr("Remove\u2026")
+                                    onClicked: {
+                                        if (!wgRow.confirmDel) { wgRow.confirmDel = true; return; }
+                                        wgRow.confirmDel = false; wgRow.open = false;
+                                        if (root.bar) root.bar.wgDelete(wgRow.modelData);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SRow {
+                        t: pal
+                        visible: netPane.wgList.length === 0
+                        title: I18n.tr("No WireGuard tunnels")
+                        subtitle: I18n.tr("Import a .conf file from your VPN provider or server, or enter the details by hand.")
+                    }
+                    SRow {
+                        t: pal
+                        title: I18n.tr("Add Tunnel")
+                        subtitle: netPane.wgBusy === "add" ? I18n.tr("Adding\u2026") : I18n.tr("New tunnels start switched off")
+                        Row {
+                            spacing: 8
+                            SButton { t: pal; text: I18n.tr("Import from File\u2026"); onClicked: { if (root.bar) root.bar.wgImportPick(); } }
+                            SButton { t: pal; text: netPane.adding ? I18n.tr("Cancel") : I18n.tr("Add Manually\u2026"); onClicked: { if (netPane.adding) netPane.wgClearForm(); netPane.adding = !netPane.adding; } }
+                        }
+                    }
+                }
+                SLabel { t: pal; text: root.bar ? root.bar.wgError : ""; visible: root.bar && root.bar.wgError !== ""; color: pal.danger }
+
+                SLabel { t: pal; header: true; visible: netPane.adding; text: I18n.tr("New WireGuard Tunnel") }
+                SCard {
+                    t: pal
+                    visible: netPane.adding
+                    SRow { t: pal; title: I18n.tr("Name"); subtitle: I18n.tr("Also the interface name: up to 15 characters, no spaces")
+                        WgField { t: pal; placeholder: "home-vpn"; text: netPane.form.name || ""; onEdited: v => netPane.setF("name", v) } }
+                    SRow { t: pal; title: I18n.tr("Private key"); subtitle: I18n.tr("This computer's key ([Interface] PrivateKey)")
+                        WgField { t: pal; secret: true; placeholder: I18n.tr("44 characters, ends in ="); text: netPane.form.priv || ""; onEdited: v => netPane.setF("priv", v) } }
+                    SRow { t: pal; title: I18n.tr("Address"); subtitle: I18n.tr("This computer's address in the tunnel")
+                        WgField { t: pal; placeholder: "10.0.0.2/32"; text: netPane.form.addr || ""; onEdited: v => netPane.setF("addr", v) } }
+                    SRow { t: pal; title: I18n.tr("DNS servers"); subtitle: I18n.tr("Optional, comma-separated")
+                        WgField { t: pal; placeholder: "10.0.0.1"; text: netPane.form.dns || ""; onEdited: v => netPane.setF("dns", v) } }
+                    SRow { t: pal; title: I18n.tr("Peer public key"); subtitle: I18n.tr("The server's key ([Peer] PublicKey)")
+                        WgField { t: pal; placeholder: I18n.tr("44 characters, ends in ="); text: netPane.form.pub || ""; onEdited: v => netPane.setF("pub", v) } }
+                    SRow { t: pal; title: I18n.tr("Preshared key"); subtitle: I18n.tr("Optional")
+                        WgField { t: pal; secret: true; placeholder: I18n.tr("optional"); text: netPane.form.psk || ""; onEdited: v => netPane.setF("psk", v) } }
+                    SRow { t: pal; title: I18n.tr("Endpoint"); subtitle: I18n.tr("Server address and port")
+                        WgField { t: pal; placeholder: "vpn.example.com:51820"; text: netPane.form.endpoint || ""; onEdited: v => netPane.setF("endpoint", v) } }
+                    SRow { t: pal; title: I18n.tr("Allowed IPs"); subtitle: I18n.tr("Traffic sent through the tunnel. 0.0.0.0/0, ::/0 = everything")
+                        WgField { t: pal; text: netPane.form.allowed || ""; onEdited: v => netPane.setF("allowed", v) } }
+                    SRow { t: pal; title: I18n.tr("Persistent keepalive"); subtitle: I18n.tr("Optional, seconds (25 keeps it alive behind NAT)")
+                        WgField { t: pal; placeholder: "25"; text: netPane.form.keep || ""; onEdited: v => netPane.setF("keep", v) } }
+                    SRow {
+                        t: pal
+                        title: netPane.formError !== "" ? netPane.formError : ""
+                        Row {
+                            spacing: 8
+                            SButton { t: pal; text: I18n.tr("Cancel"); onClicked: { netPane.wgClearForm(); netPane.adding = false; } }
+                            SButton { t: pal; text: netPane.wgBusy === "add" ? I18n.tr("Adding\u2026") : I18n.tr("Add Tunnel"); onClicked: netPane.wgSave() }
                         }
                     }
                 }
