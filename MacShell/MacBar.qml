@@ -2529,17 +2529,19 @@ Scope {
     function refreshConnections() { if (!connProc.running) connProc.running = true; }
     Process {
         id: connProc
-        command: ["sh", "-c", "nmcli -t -f NAME,UUID,TYPE,DEVICE connection show 2>/dev/null"]
+        command: ["sh", "-c", "nmcli -t -f NAME,UUID,TYPE,DEVICE,ACTIVE connection show 2>/dev/null"]
         stdout: StdioCollector {
             onStreamFinished: {
                 var rows = [], lines = text.split("\n");
                 for (var i = 0; i < lines.length; i++) {
                     if (!lines[i]) continue;
                     var f = root.splitNm(lines[i]);
-                    if (f.length < 4) continue;
+                    if (f.length < 5) continue;
                     var type = f[2];
                     if (type !== "vpn" && type !== "wireguard" && type !== "802-3-ethernet") continue;
-                    rows.push({ name: f[0], uuid: f[1], type: type, device: f[3] === "--" ? "" : f[3], active: f[3] !== "--",
+                    // terse mode prints an empty DEVICE (not "--") for inactive connections: use the ACTIVE column
+                    var dev = (f[3] === "--") ? "" : f[3];
+                    rows.push({ name: f[0], uuid: f[1], type: type, device: dev, active: f[4] === "yes",
                                 vpn: type === "vpn" || type === "wireguard" });
                 }
                 rows.sort(function (a,b) { return (b.active?1:0)-(a.active?1:0); });
