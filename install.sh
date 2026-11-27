@@ -1749,10 +1749,13 @@ write_macshell_lua() {
     # The copy below is only the fallback for a source tree that does not contain it.
     local shipped="${QML_ROOT:-}/macshell.lua"
     if [ -n "${QML_ROOT:-}" ] && [ -f "$shipped" ] && grep -qF -- "$MACLUA_BEGIN" "$shipped" && grep -qF -- "$MACLUA_END" "$shipped"; then
+        if cmp -s "$shipped" "$f"; then ok "MacShell autostart and keybinds unchanged ($f)"; return 0; fi
         cp -f "$shipped" "$f"
+        HYPR_RELOAD=1
         ok "MacShell autostart and keybinds -> $f"
         return 0
     fi
+    local gen; gen=$(mktemp) || return 1
     {
         printf '%s\n' "$MACLUA_BEGIN"
         cat <<'MACSHELL_LUA'
@@ -1806,8 +1809,25 @@ end
 hl.bind("SUPER + L",          hl.dsp.exec_cmd("sh ~/.config/quickshell/MacLock/lock-via-ipc.sh"))
 MACSHELL_LUA
         printf '%s\n' "$MACLUA_END"
-    } > "$f"
+    } > "$gen"
+    if cmp -s "$gen" "$f"; then rm -f "$gen"; ok "MacShell autostart and keybinds unchanged ($f)"; return 0; fi
+    cat "$gen" > "$f"; rm -f "$gen"
+    HYPR_RELOAD=1
     ok "MacShell autostart and keybinds -> $f"
+}
+
+# Hyprland auto-reloads hyprland.lua on every write, but not macshell.lua (it is require()d, not watched).
+# The installer therefore writes hyprland.lua at most once, and reloads Hyprland itself, once, after both files are final.
+# (rena fork: the old refresh deleted the block with sed, trimmed, then appended it again: three writes. Hyprland
+# reloaded on the first one, without require("macshell"), and could miss the later ones, which left the session
+# without any MacShell keybinds: Print, SUPER+Space, SUPER+L, ALT+TAB ...)
+HYPR_RELOAD=0
+reload_hyprland_if_needed() {
+    [ "$HYPR_RELOAD" = 1 ] || return 0
+    HYPR_RELOAD=0
+    have hyprctl && [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] || return 0
+    sleep 0.3
+    hyprctl reload >/dev/null 2>&1 && ok "Hyprland config reloaded"
 }
 
 # a refreshed block is appended after an empty line: drop the empty lines left at the end first, or every run adds one
@@ -1832,17 +1852,25 @@ lua_block() { # lua_block <with-rules 0|1>
 }
 
 add_autostart() {
-    [ "$SKIP_AUTOSTART" = 1 ] && return 0
+    [ "$SKIP_AUTOSTART" = 1 ] && { reload_hyprland_if_needed; return 0; }
     step "Hyprland autostart"
     local conf="$HYPR_DIR/hyprland.conf" lua="$HYPR_DIR/hyprland.lua" rules=0
     if [ -f "$lua" ]; then
         if grep -qF -- "$MARK_BEGIN" "$lua"; then
             # refresh our own block (keeps the start command current), keeps everything else as it is
             local had_rules=0; grep -q 'hl.layer_rule({ name = "macdock"' "$lua" && had_rules=1
-            sedi "\|$MARK_BEGIN|,\|$MARK_END|d" "$lua"
-            trim_blank_tail "$lua"
-            { echo; lua_block "$had_rules"; } >> "$lua"
-            ok "autostart block in $lua refreshed"
+            local new; new=$(mktemp) || return 1
+            sed "\|$MARK_BEGIN|,\|$MARK_END|d" "$lua" > "$new"
+            trim_blank_tail "$new"
+            { echo; lua_block "$had_rules"; } >> "$new"
+            if cmp -s "$new" "$lua"; then
+                ok "autostart block in $lua is current"
+            else
+                cat "$new" > "$lua"           # one write, through a symlink if hyprland.lua is one
+                HYPR_RELOAD=1
+                ok "autostart block in $lua refreshed"
+            fi
+            rm -f "$new"
         elif grep -Eq "macshell-start|(qs|quickshell)[[:space:]]+(-c|--config)[[:space:]]+$NAME" "$lua"; then
             if ! grep -qF 'require("macshell")' "$lua" && ! grep -qF 'macshell.lua' "$lua"; then
                 cp -f "$lua" "$lua.macshell-backup"
@@ -1880,6 +1908,7 @@ add_autostart() {
         say "      conf:  exec-once = $(START_CMD)"
     fi
     stop_conflicts
+    reload_hyprland_if_needed
     return 0
 }
 
@@ -2141,6 +2170,7 @@ touch "$DEST/shell.qml"
 if [ "$UPDATE_MODE" = 1 ]; then
     # the autostart block may need a newer start command: refresh it only if we wrote it
     if [ -f "$HYPR_DIR/hyprland.lua" ] && grep -qF -- "$MARK_BEGIN" "$HYPR_DIR/hyprland.lua"; then SKIP_AUTOSTART=0; add_autostart >/dev/null 2>&1 || true; fi
+    reload_hyprland_if_needed
     ok "updated to $RESOLVED_ID"
     exit 0
 fi
